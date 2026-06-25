@@ -8,3 +8,7 @@ backend/credentials.json
 backend/drive_token.json
 backend/*.json
 *.json
+
+# Python
+__pycache__/
+*.pyc
