@@ -1,20 +1,26 @@
 """
-data_loader.py  —  Lê CSVs locais em backend/data/.
+data_loader.py  —  Lê artigos_equipe_mapbiomas.csv (exportação OpenAlex flat).
 
-CSVs esperados:
-  articles_data.csv, authors_data.csv, authorships.csv,
-  institutions_data.csv, source_data.csv
+Colunas principais:
+  id, title, publication_year, authorships (JSON),
+  fwci, cited_by_count, full_text_abstract,
+  citation_normalized_percentile.value,
+  primary_topic.subfield.display_name,
+  primary_location.source.*, open_access.*
 """
 
+import ast
 import csv
 import json
 import os
+import re
 import threading
 from collections import Counter
 from functools import lru_cache
 from typing import Optional
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+CSV_FILE = "artigos_equipe_mapbiomas.csv"
 
 
 # ── Auxiliares de tipo ────────────────────────────────────────────────────────
@@ -29,7 +35,7 @@ def _safe_float(value) -> Optional[float]:
 
 def _safe_int(value) -> Optional[int]:
     try:
-        return int(value)
+        return int(float(value))
     except (ValueError, TypeError):
         return None
 
@@ -40,24 +46,26 @@ def _safe_bool(value) -> bool:
     if isinstance(value, int):
         return value == 1
     if isinstance(value, str):
-        return value.strip() in ("1", "true", "True", "TRUE")
+        return value.strip().lower() in ("1", "true")
     return False
 
 
-def _safe_json(value) -> Optional[dict]:
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return value
-    if not isinstance(value, str) or not value.strip():
-        return None
+def _parse_authorships(value) -> list:
+    """Parseia coluna authorships — JSON ou repr Python."""
+    if not value or not isinstance(value, str) or not value.strip():
+        return []
+    text = value.strip()
     try:
-        return json.loads(value)
-    except (json.JSONDecodeError, TypeError):
-        return None
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    try:
+        return ast.literal_eval(text)
+    except Exception:
+        return []
 
 
-# ── Leitura de CSV ────────────────────────────────────────────────────────────
+# ── Leitura do CSV ────────────────────────────────────────────────────────────
 
 def _read_csv(filename: str) -> list[dict]:
     path = os.path.join(DATA_DIR, filename)
@@ -68,228 +76,162 @@ def _read_csv(filename: str) -> list[dict]:
 # ── Cache de dados brutos ─────────────────────────────────────────────────────
 
 @lru_cache(maxsize=None)
-def _load_raw():
-    articles_raw     = _read_csv("articles_data.csv")
-    authors_raw      = _read_csv("authors_data.csv")
-    authorships_raw  = _read_csv("authorships.csv")
-    institutions_raw = _read_csv("institutions_data.csv")
-    sources_raw      = _read_csv("source_data.csv")
+def _load_raw() -> list[dict]:
+    return _read_csv(CSV_FILE)
 
-    authors_idx      = {r["author_id"]: r for r in authors_raw}
-    institutions_idx = {r["institution_id"]: r for r in institutions_raw}
-    sources_idx      = {r["source_id"]: r for r in sources_raw}
 
-    authorships_by_work: dict[str, list[dict]] = {}
+# ── Constrói objeto de publicação ─────────────────────────────────────────────
+
+def _build_publication(row: dict) -> dict:
+    # Authorships (JSON embutido na coluna)
+    ships = _parse_authorships(row.get("authorships", ""))
     pos_order = {"first": 0, "middle": 1, "last": 2}
-    for row in authorships_raw:
-        wid = row["work_id"]
-        authorships_by_work.setdefault(wid, []).append(row)
-    for wid in authorships_by_work:
-        authorships_by_work[wid].sort(
-            key=lambda r: pos_order.get(r.get("author_position", ""), 99)
-        )
-
-    return articles_raw, authors_idx, authorships_by_work, institutions_idx, sources_idx
-
-
-# ── Constrói objeto de publicação enriquecido ─────────────────────────────────
-
-def _build_publication(
-    article: dict,
-    authors_idx: dict,
-    authorships_by_work: dict,
-    institutions_idx: dict,
-    sources_idx: dict,
-) -> dict:
-    work_id = article["work_id"]
-
-    source_raw = sources_idx.get(article.get("source_id", ""))
-    source = None
-    if source_raw:
-        source = {
-            "source_id":             source_raw["source_id"],
-            "display_name":          source_raw["display_name"],
-            "issn_l":                source_raw.get("issn_l"),
-            "h_index":               _safe_int(source_raw.get("h_index")),
-            "two_yr_mean_citedness": _safe_float(source_raw.get("two_yr_mean_citedness")),
-            "is_oa":                 _safe_bool(source_raw.get("is_oa")),
-            "is_core":               _safe_bool(source_raw.get("is_core")),
-            "is_in_doaj":            _safe_bool(source_raw.get("is_in_doaj")),
-            "is_in_scielo":          _safe_bool(source_raw.get("is_in_scielo")),
-            "country_code":          source_raw.get("country_code"),
-        }
+    ships.sort(key=lambda s: pos_order.get(s.get("author_position", ""), 99))
 
     authors = []
-    for ship in authorships_by_work.get(work_id, []):
-        author_raw = authors_idx.get(ship["author_id"])
-        if not author_raw:
-            continue
-        inst_raw = institutions_idx.get(ship.get("institution_id", ""))
+    for ship in ships:
+        author = ship.get("author") or {}
+        insts  = ship.get("institutions") or []
         institution = None
-        if inst_raw:
+        if insts:
+            inst = insts[0]
             institution = {
-                "institution_id": inst_raw["institution_id"],
-                "display_name":   inst_raw["display_name"],
-                "country_code":   inst_raw.get("country_code"),
-                "country":        inst_raw.get("country"),
-                "city":           inst_raw.get("city"),
-                "type":           inst_raw.get("type"),
+                "institution_id": inst.get("id"),
+                "display_name":   inst.get("display_name"),
+                "country_code":   inst.get("country_code"),
+                "type":           inst.get("type"),
             }
         authors.append({
-            "author_id":    author_raw["author_id"],
-            "display_name": author_raw["display_name"],
-            "orcid":        author_raw.get("orcid") or None,
-            "h_index":      _safe_int(author_raw.get("h_index")),
-            "works_count":  _safe_int(author_raw.get("works_count")),
+            "author_id":    author.get("id"),
+            "display_name": author.get("display_name"),
+            "orcid":        author.get("orcid") or None,
             "position":     ship.get("author_position"),
             "institution":  institution,
         })
 
-    primary_topic = _safe_json(article.get("primary_topic"))
+    # Revista (colunas flat)
+    source_id = row.get("primary_location.source.id") or None
+    source = None
+    if source_id:
+        source = {
+            "source_id":    source_id,
+            "display_name": row.get("primary_location.source.display_name") or None,
+            "issn_l":       row.get("primary_location.source.issn_l") or None,
+            "is_oa":        _safe_bool(row.get("primary_location.source.is_oa")),
+            "is_core":      _safe_bool(row.get("primary_location.source.is_core")),
+            "is_in_doaj":   _safe_bool(row.get("primary_location.source.is_in_doaj")),
+        }
+
+    # Tópico primário (colunas flat)
+    topic_name = row.get("primary_topic.display_name") or None
     topic_display = None
-    if primary_topic:
+    if topic_name:
         topic_display = {
-            "display_name": primary_topic.get("display_name"),
-            "subfield":     primary_topic.get("subfield", {}).get("display_name") if isinstance(primary_topic.get("subfield"), dict) else None,
-            "field":        primary_topic.get("field", {}).get("display_name") if isinstance(primary_topic.get("field"), dict) else None,
-            "domain":       primary_topic.get("domain", {}).get("display_name") if isinstance(primary_topic.get("domain"), dict) else None,
+            "display_name": topic_name,
+            "subfield":     row.get("primary_topic.subfield.display_name") or None,
+            "field":        row.get("primary_topic.field.display_name") or None,
+            "domain":       row.get("primary_topic.domain.display_name") or None,
         }
 
     return {
-        "work_id":              work_id,
-        "doi":                  article.get("doi"),
-        "title":                article.get("title"),
-        "year":                 _safe_int(article.get("publication_year")),
-        "publication_date":     article.get("publication_date"),
-        "language":             article.get("language"),
-        "is_oa":                _safe_bool(article.get("is_oa")),
-        "oa_status":            article.get("oa_status"),
-        "pdf_url":              article.get("pdf_url") or article.get("content_url_pdf") or None,
-        "type":                 article.get("type"),
-        "fwci":                 _safe_float(article.get("fwci")),
-        "cited_by_count":       _safe_int(article.get("cited_by_count")),
-        "cnp":                  _safe_float(article.get("citation_normalized_percentile_value")),
-        "cnp_is_in_top_1_percent":  _safe_bool(article.get("cnp_is_in_top_1_percent")),
-        "cnp_is_in_top_10_percent": _safe_bool(article.get("cnp_is_in_top_10_percent")),
-        "abstract":             article.get("abstract_full_text") or None,
-        "primary_topic":        topic_display,
-        "source":               source,
-        "authors":              authors,
-        "countries_distinct_count":    _safe_int(article.get("countries_distinct_count")),
-        "institutions_distinct_count": _safe_int(article.get("institutions_distinct_count")),
-        "metadata_source":             article.get("metadata_source") or None,
+        "work_id":          row.get("id") or "",
+        "doi":              row.get("doi") or row.get("ids.doi") or None,
+        "title":            row.get("title") or row.get("display_name") or None,
+        "year":             _safe_int(row.get("publication_year")),
+        "language":         row.get("language") or None,
+        "is_oa":            _safe_bool(row.get("open_access.is_oa")),
+        "oa_status":        row.get("open_access.oa_status") or None,
+        "pdf_url":          row.get("primary_location.pdf_url") or None,
+        "type":             row.get("type") or None,
+        "fwci":             _safe_float(row.get("fwci")),
+        "cited_by_count":   _safe_int(row.get("cited_by_count")),
+        "cnp":              _safe_float(row.get("citation_normalized_percentile.value")),
+        "cnp_is_in_top_1_percent":  _safe_bool(row.get("citation_normalized_percentile.is_in_top_1_percent")),
+        "cnp_is_in_top_10_percent": _safe_bool(row.get("citation_normalized_percentile.is_in_top_10_percent")),
+        "abstract":         row.get("full_text_abstract") or None,
+        "primary_topic":    topic_display,
+        "source":           source,
+        "authors":          authors,
+        "countries_distinct_count":    _safe_int(row.get("countries_distinct_count")),
+        "institutions_distinct_count": _safe_int(row.get("institutions_distinct_count")),
     }
-
-
-# ── Constantes e helpers de agregação ────────────────────────────────────────
-
-_EXCLUDED_YEARS = {1973, 1978}
-
-
-def _build_year_series(pubs: list[dict]) -> tuple[list[dict], list[dict]]:
-    year_openalex: Counter = Counter()
-    year_other:    Counter = Counter()
-    for p in pubs:
-        if not p["year"]:
-            continue
-        if p.get("metadata_source") == "OpenAlex":
-            year_openalex[p["year"]] += 1
-        else:
-            year_other[p["year"]] += 1
-
-    years_sorted = sorted(
-        y for y in set(year_openalex.keys()) | set(year_other.keys())
-        if y not in _EXCLUDED_YEARS
-    )
-    pub_year_data = [
-        {"year": str(y), "openalex": year_openalex.get(y, 0), "other": year_other.get(y, 0)}
-        for y in years_sorted
-    ]
-
-    cumulative, running = [], 0
-    for item in pub_year_data:
-        running += item["openalex"] + item["other"]
-        cumulative.append({"year": item["year"], "count": running})
-
-    return pub_year_data, cumulative
 
 
 # ── API pública ───────────────────────────────────────────────────────────────
 
 @lru_cache(maxsize=None)
 def get_all_publications() -> list[dict]:
-    articles_raw, authors_idx, authorships_by_work, institutions_idx, sources_idx = _load_raw()
-    return [
-        _build_publication(a, authors_idx, authorships_by_work, institutions_idx, sources_idx)
-        for a in articles_raw
-    ]
+    return [_build_publication(row) for row in _load_raw()]
 
 
 def get_overview_metrics() -> dict:
     pubs = get_all_publications()
 
-    pub_year_data, cumulative = _build_year_series(pubs)
+    # Série temporal
+    year_counts: Counter = Counter()
+    for p in pubs:
+        if p["year"]:
+            year_counts[p["year"]] += 1
 
-    ranked = sorted(
-        [p for p in pubs if p["cnp"] is not None],
-        key=lambda p: (p["cnp"], p["fwci"] or 0),
-        reverse=True,
-    )[:25]
+    years_sorted  = sorted(year_counts)
+    pub_year_data = [{"year": str(y), "count": year_counts[y]} for y in years_sorted]
 
-    top_cited = []
-    for p in ranked:
-        first_author = next((a["display_name"] for a in p["authors"] if a["position"] == "first"), None)
-        top_cited.append({
-            "work_id":        p["work_id"],
-            "title":          p["title"],
-            "authors_label":  f"{first_author} et al." if first_author else "—",
-            "year":           p["year"],
-            "cnp":            p["cnp"],
-            "fwci":           p["fwci"],
-            "cited_by_count": p["cited_by_count"],
-            "abstract":       p["abstract"],
-            "source":         p["source"],
-        })
+    cumulative, running = [], 0
+    for item in pub_year_data:
+        running += item["count"]
+        cumulative.append({"year": item["year"], "count": running})
 
-    lang_set       = sorted({p["language"] for p in pubs if p.get("language")})
-    author_ids     = {a["author_id"] for p in pubs for a in p.get("authors", [])}
-    source_ids     = {p["source"]["source_id"] for p in pubs if p.get("source")}
-    country_codes  = {
-        a["institution"]["country_code"]
-        for p in pubs for a in p.get("authors", [])
-        if a.get("institution") and a["institution"].get("country_code")
+    # Open Access
+    oa_count     = sum(1 for p in pubs if p["is_oa"])
+    closed_count = len(pubs) - oa_count
+    oa_data = [
+        {"name": "Open Access",   "value": oa_count},
+        {"name": "Closed Access", "value": closed_count},
+    ]
+
+    # Autores únicos
+    author_ids = {
+        a["author_id"] for p in pubs
+        for a in p.get("authors", []) if a.get("author_id")
     }
-    institution_ids = {
-        a["institution"]["institution_id"]
-        for p in pubs for a in p.get("authors", [])
-        if a.get("institution")
-    }
+
+    # % em revistas core
+    total_with_source = sum(1 for p in pubs if p.get("source"))
+    core_count        = sum(1 for p in pubs if p.get("source") and p["source"].get("is_core"))
+    pct_core = round(core_count / total_with_source * 100) if total_with_source else 0
 
     return {
-        "total_publications":  len(pubs),
-        "total_authors":       len(author_ids),
-        "total_sources":       len(source_ids),
-        "total_countries":     len(country_codes),
-        "total_institutions":  len(institution_ids),
-        "pub_year_data":       pub_year_data,
-        "cumulative_data":     cumulative,
-        "top_cited":           top_cited,
-        "available_languages": lang_set,
+        "total_publications": len(pubs),
+        "total_authors":      len(author_ids),
+        "pct_core":           pct_core,
+        "pub_year_data":      pub_year_data,
+        "cumulative_data":    cumulative,
+        "oa_data":            oa_data,
     }
 
 
-def get_chart_data(language: str = "", core_filter: str = "") -> dict:
+def get_articles_list() -> list[dict]:
+    """Lista compacta de artigos para exibição em cards."""
     pubs = get_all_publications()
-
-    if language:
-        pubs = [p for p in pubs if p.get("language") == language]
-    if core_filter == "core":
-        pubs = [p for p in pubs if p.get("source") and p["source"].get("is_core")]
-    elif core_filter == "not_core":
-        pubs = [p for p in pubs if not (p.get("source") and p["source"].get("is_core"))]
-
-    pub_year_data, cumulative = _build_year_series(pubs)
-    return {"pub_year_data": pub_year_data, "cumulative_data": cumulative}
+    result = []
+    for p in pubs:
+        first = next(
+            (a["display_name"] for a in p.get("authors", []) if a.get("position") == "first"),
+            None,
+        )
+        result.append({
+            "work_id":       p["work_id"],
+            "title":         p["title"],
+            "authors_label": f"{first} et al." if first else "—",
+            "year":          p["year"],
+            "abstract":      p["abstract"],
+            "source_name":   (p.get("source") or {}).get("display_name"),
+            "doi":           p.get("doi"),
+            "is_oa":         p["is_oa"],
+        })
+    # Ordena por ano decrescente
+    result.sort(key=lambda x: x["year"] or 0, reverse=True)
+    return result
 
 
 _STOPWORDS = {
@@ -313,7 +255,7 @@ _STOPWORDS = {
     "very", "well", "often", "even", "just", "only", "s", "t", "re",
     "ve", "ll", "d", "new", "high", "low", "us", "our", "we", "they",
     "them", "their", "he", "she", "his", "her", "my", "me", "i", "you",
-    "your", "its", "our", "was", "were", "been", "being",
+    "your", "was", "were", "been", "being",
     "study", "paper", "research", "analysis", "results", "data", "method",
     "methods", "approach", "model", "models", "show", "shows", "showed",
     "shown", "suggest", "suggests", "indicate", "indicates", "findings",
@@ -349,29 +291,20 @@ _STOPWORDS = {
 
 
 def _tokenize(text: str) -> list[str]:
-    import re
     words = re.findall(r"[a-záàâãéèêíïóôõöúüçñ']+", text.lower())
     return [w for w in words if len(w) >= 4 and w not in _STOPWORDS]
 
 
-def get_wordcloud_data(source: str = "title", limit: int = 100) -> list[dict]:
+def get_wordcloud_data(source: str = "abstract", limit: int = 100) -> list[dict]:
     pubs = get_all_publications()
     counts: Counter = Counter()
-
     for pub in pubs:
-        if source == "abstract":
-            text = pub.get("abstract") or ""
-        else:
-            text = pub.get("title") or ""
+        text = (pub.get("abstract") if source == "abstract" else pub.get("title")) or ""
         counts.update(_tokenize(text))
-
-    return [
-        {"text": word, "value": count}
-        for word, count in counts.most_common(limit)
-    ]
+    return [{"text": w, "value": c} for w, c in counts.most_common(limit)]
 
 
-# ── Warmup e refresh — simplificados para staging ────────────────────────────
+# ── Warmup ────────────────────────────────────────────────────────────────────
 
 def warmup() -> None:
     def _run():
@@ -384,4 +317,4 @@ def warmup() -> None:
 
 
 def start_background_refresh() -> None:
-    pass  # dados congelados — sem refresh periódico
+    pass

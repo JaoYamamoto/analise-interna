@@ -11,7 +11,7 @@ load_dotenv(".env.local", override=True)
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from data_loader import (
-    get_overview_metrics, get_chart_data, get_wordcloud_data,
+    get_overview_metrics, get_articles_list, get_wordcloud_data,
     warmup, start_background_refresh,
 )
 
@@ -40,12 +40,19 @@ def overview():
         return _err(e)
 
 
-@app.get("/api/metrics/chart-data")
-def chart_data():
+@app.get("/api/articles")
+def articles():
     try:
-        language    = request.args.get("language", "").strip()
-        core_filter = request.args.get("core", "").strip()
-        return jsonify(get_chart_data(language=language, core_filter=core_filter))
+        q = request.args.get("q", "").strip().lower()
+        result = get_articles_list()
+        if q:
+            result = [
+                a for a in result
+                if q in (a.get("title") or "").lower()
+                or q in (a.get("authors_label") or "").lower()
+                or q in (a.get("source_name") or "").lower()
+            ]
+        return jsonify(result)
     except Exception as e:
         return _err(e)
 
