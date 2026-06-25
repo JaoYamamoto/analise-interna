@@ -1,0 +1,10 @@
+CLAUDE.md
+.claude
+
+# credenciais e env — nunca commitar
+.env
+.env.local
+backend/credentials.json
+backend/drive_token.json
+backend/*.json
+*.json

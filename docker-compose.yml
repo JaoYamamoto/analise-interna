@@ -1,0 +1,20 @@
+services:
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      # Deixe vazio se rodar no GCP (ADC automático).
+      # Fora do GCP: aponte para o arquivo montado abaixo.
+      GOOGLE_APPLICATION_CREDENTIALS: ${GCP_KEY_PATH:+/run/gcp-key.json}
+    volumes:
+      # Monta a chave em tempo de execução — nunca vai para a imagem.
+      # Se GCP_KEY_PATH não estiver definido, a linha é ignorada.
+      - ${GCP_KEY_PATH:-/dev/null}:/run/gcp-key.json:ro
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
