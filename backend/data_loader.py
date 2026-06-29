@@ -164,50 +164,102 @@ def get_all_publications() -> list[dict]:
     return [_build_publication(row) for row in _load_raw()]
 
 
-def get_overview_metrics() -> dict:
-    pubs = get_all_publications()
-
-    # Série temporal
+def _build_year_series(pubs: list[dict]) -> tuple[list[dict], list[dict]]:
     year_counts: Counter = Counter()
     for p in pubs:
         if p["year"]:
             year_counts[p["year"]] += 1
-
     years_sorted  = sorted(year_counts)
     pub_year_data = [{"year": str(y), "count": year_counts[y]} for y in years_sorted]
-
     cumulative, running = [], 0
     for item in pub_year_data:
         running += item["count"]
         cumulative.append({"year": item["year"], "count": running})
+    return pub_year_data, cumulative
 
-    # Open Access
-    oa_count     = sum(1 for p in pubs if p["is_oa"])
-    closed_count = len(pubs) - oa_count
-    oa_data = [
-        {"name": "Open Access",   "value": oa_count},
-        {"name": "Closed Access", "value": closed_count},
-    ]
 
-    # Autores únicos
+def get_overview_metrics() -> dict:
+    pubs = get_all_publications()
+
+    pub_year_data, cumulative = _build_year_series(pubs)
+
+    # Top 25 por CNP (desempate: FWCI)
+    ranked = sorted(
+        [p for p in pubs if p["cnp"] is not None],
+        key=lambda p: (p["cnp"], p["fwci"] or 0),
+        reverse=True,
+    )[:25]
+    top_cited = []
+    for p in ranked:
+        first = next((a["display_name"] for a in p["authors"] if a["position"] == "first"), None)
+        top_cited.append({
+            "work_id":        p["work_id"],
+            "title":          p["title"],
+            "authors_label":  f"{first} et al." if first else "—",
+            "year":           p["year"],
+            "cnp":            p["cnp"],
+            "fwci":           p["fwci"],
+            "cited_by_count": p["cited_by_count"],
+            "abstract":       p["abstract"],
+            "source":         p["source"],
+        })
+
+    # Conjuntos únicos
     author_ids = {
         a["author_id"] for p in pubs
         for a in p.get("authors", []) if a.get("author_id")
     }
+    source_ids = {p["source"]["source_id"] for p in pubs if p.get("source")}
+    country_codes = {
+        a["institution"]["country_code"]
+        for p in pubs for a in p.get("authors", [])
+        if a.get("institution") and a["institution"].get("country_code")
+    }
+    institution_ids = {
+        a["institution"]["institution_id"]
+        for p in pubs for a in p.get("authors", [])
+        if a.get("institution") and a["institution"].get("institution_id")
+    }
+
+    # Open Access
+    oa_count = sum(1 for p in pubs if p["is_oa"])
+    oa_data = [
+        {"name": "Open Access",   "value": oa_count},
+        {"name": "Closed Access", "value": len(pubs) - oa_count},
+    ]
 
     # % em revistas core
     total_with_source = sum(1 for p in pubs if p.get("source"))
-    core_count        = sum(1 for p in pubs if p.get("source") and p["source"].get("is_core"))
+    core_count = sum(1 for p in pubs if p.get("source") and p["source"].get("is_core"))
     pct_core = round(core_count / total_with_source * 100) if total_with_source else 0
 
+    lang_set = sorted({p["language"] for p in pubs if p.get("language")})
+
     return {
-        "total_publications": len(pubs),
-        "total_authors":      len(author_ids),
-        "pct_core":           pct_core,
-        "pub_year_data":      pub_year_data,
-        "cumulative_data":    cumulative,
-        "oa_data":            oa_data,
+        "total_publications":  len(pubs),
+        "total_authors":       len(author_ids),
+        "total_sources":       len(source_ids),
+        "total_countries":     len(country_codes),
+        "total_institutions":  len(institution_ids),
+        "pub_year_data":       pub_year_data,
+        "cumulative_data":     cumulative,
+        "top_cited":           top_cited,
+        "available_languages": lang_set,
+        "oa_data":             oa_data,
+        "pct_core":            pct_core,
     }
+
+
+def get_chart_data(language: str = "", core_filter: str = "") -> dict:
+    pubs = get_all_publications()
+    if language:
+        pubs = [p for p in pubs if p.get("language") == language]
+    if core_filter == "core":
+        pubs = [p for p in pubs if p.get("source") and p["source"].get("is_core")]
+    elif core_filter == "not_core":
+        pubs = [p for p in pubs if not (p.get("source") and p["source"].get("is_core"))]
+    pub_year_data, cumulative = _build_year_series(pubs)
+    return {"pub_year_data": pub_year_data, "cumulative_data": cumulative}
 
 
 def get_articles_list() -> list[dict]:
