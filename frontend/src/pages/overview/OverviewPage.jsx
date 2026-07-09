@@ -4,7 +4,6 @@ import { Spinner } from "../../components/Spinner.jsx";
 import { ErrorMsg } from "../../components/ErrorMsg.jsx";
 import { StatCard } from "./StatCard.jsx";
 import { ChartCard } from "./ChartCard.jsx";
-import { DonutChart } from "./DonutChart.jsx";
 import { WordCloudCard } from "./WordCloudCard.jsx";
 import { ArticleList } from "./ArticleList.jsx";
 
@@ -44,10 +43,6 @@ export function OverviewPage() {
             type="bar"
             color="#52a98b"
             dataKey="count"
-          />
-          <DonutChart
-            title="Status de Acesso"
-            data={metrics.oa_data}
           />
         </div>
 

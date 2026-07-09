@@ -235,6 +235,25 @@ def get_overview_metrics() -> dict:
 
     lang_set = sorted({p["language"] for p in pubs if p.get("language")})
 
+    # Citações recebidas por ano (agregado de counts_by_year de cada artigo)
+    cit_by_year: Counter = Counter()
+    for row in _load_raw():
+        parsed = _parse_authorships(row.get("counts_by_year", ""))
+        if isinstance(parsed, list):
+            for entry in parsed:
+                y = entry.get("year")
+                c = entry.get("cited_by_count", 0)
+                if y and c:
+                    cit_by_year[int(y)] += int(c)
+    citations_by_year = [
+        {"year": str(y), "count": cit_by_year[y]}
+        for y in sorted(cit_by_year)
+    ]
+    citations_cumulative, running = [], 0
+    for item in citations_by_year:
+        running += item["count"]
+        citations_cumulative.append({"year": item["year"], "count": running})
+
     return {
         "total_publications":  len(pubs),
         "total_authors":       len(author_ids),
@@ -243,6 +262,8 @@ def get_overview_metrics() -> dict:
         "total_institutions":  len(institution_ids),
         "pub_year_data":       pub_year_data,
         "cumulative_data":     cumulative,
+        "citations_by_year":      citations_by_year,
+        "citations_cumulative":   citations_cumulative,
         "top_cited":           top_cited,
         "available_languages": lang_set,
         "oa_data":             oa_data,
